@@ -2,10 +2,11 @@ Flask
 Flask-Cors
 Flask-SQLAlchemy
 python-dotenv
+Flask-Limiter
+Flask-WTF
 openai
 gunicorn
 requests
 Pillow
 psycopg[binary]
-Flask-Limiter
-Flask-WTF
+Flask-SQLAlchemy

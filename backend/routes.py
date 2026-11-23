@@ -17,6 +17,7 @@ from werkzeug.utils import secure_filename
 from .database import db
 from .models import (
     Note,
+    SamplePaper,
     Test,
     TestQuestion,
     TestAttempt,
@@ -59,6 +60,16 @@ batches_bp = Blueprint(
 
 # ==========================================
 # ==========================================
+
+# ==========================================
+# SAMPLE PAPERS BLUEPRINT
+# ==========================================
+
+sample_papers_bp = Blueprint(
+    "sample_papers",
+    __name__,
+    url_prefix="/api/sample-papers"
+)
 # COMMON HELPERS
 # ==========================================
   
@@ -119,6 +130,72 @@ def get_upload_folder():
     os.makedirs(folder, exist_ok=True)
 
     return folder
+
+
+# ==========================================
+# SAMPLE PAPER SECURE FILE HELPERS
+# ==========================================
+
+def get_sample_paper_folder():
+
+    folder = os.path.join(
+        current_app.instance_path,
+        "sample_papers"
+    )
+
+    os.makedirs(folder, exist_ok=True)
+
+    return folder
+
+
+def save_sample_paper_pdf(file):
+
+    if not file or not file.filename:
+        return None, None
+
+    original_name = secure_filename(file.filename)
+
+    if not original_name.lower().endswith(".pdf"):
+        raise ValueError("Only PDF files are allowed")
+
+    unique_name = uuid.uuid4().hex + "_" + original_name
+
+    folder = get_sample_paper_folder()
+
+    file_path = os.path.join(folder, unique_name)
+
+    file.save(file_path)
+
+    return unique_name, unique_name
+
+
+def get_sample_paper_file_path(paper):
+
+    if not paper.file_path:
+        return None
+
+    folder = os.path.realpath(get_sample_paper_folder())
+
+    path = os.path.realpath(
+        os.path.join(folder, os.path.basename(paper.file_path))
+    )
+
+    if (
+        os.path.commonpath([folder, path]) == folder
+        and os.path.isfile(path)
+    ):
+        return path
+
+    return None
+
+
+def delete_sample_paper_file(paper):
+
+    path = get_sample_paper_file_path(paper)
+
+    if path and os.path.isfile(path):
+        os.remove(path)
+
 # ==========================================
 # MEETING LINK VALIDATION
 # ==========================================
@@ -582,6 +659,314 @@ def get_note_file(note_id):
         download_name=note.file_name
     )
 
+
+# ==========================================
+
+# ==========================================
+# SAMPLE PAPERS SYSTEM
+# ==========================================
+
+SAMPLE_PAPER_CATEGORIES = [
+    "Annual",
+    "Half-Yearly",
+    "Practice",
+    "Important Questions"
+]
+
+
+# ------------------------------------------
+# ADMIN: UPLOAD SAMPLE PAPER
+# ------------------------------------------
+
+@sample_papers_bp.route("", methods=["POST"])
+@admin_required
+def upload_sample_paper():
+
+    data = request.form
+
+    title = data.get("title", "").strip()
+    description = data.get("description", "").strip()
+    board = data.get("board", "PSEB").strip().upper()
+    class_name = normalize_class(data.get("class_name"))
+    subject = data.get("subject", "").strip()
+    category = data.get("category", "").strip()
+
+    file = request.files.get("file")
+
+    if not all([title, class_name, subject, category, file]):
+        return jsonify({
+            "success": False,
+            "message": "All required fields and PDF are required"
+        }), 400
+
+    if board != "PSEB":
+        return jsonify({
+            "success": False,
+            "message": "Only PSEB board is supported"
+        }), 400
+
+    if class_name not in ALLOWED_CLASSES:
+        return jsonify({
+            "success": False,
+            "message": "Invalid class"
+        }), 400
+
+    if category not in SAMPLE_PAPER_CATEGORIES:
+        return jsonify({
+            "success": False,
+            "message": "Invalid sample paper category"
+        }), 400
+
+    if len(title) > 200:
+        return jsonify({
+            "success": False,
+            "message": "Title is too long"
+        }), 400
+
+    saved_path = None
+
+    try:
+
+        if not file.filename.lower().endswith(".pdf"):
+            raise ValueError("Only PDF files are allowed")
+
+        file.stream.seek(0)
+        signature = file.stream.read(5)
+        file.stream.seek(0)
+
+        if signature != b"%PDF-":
+            raise ValueError("Invalid PDF file")
+
+        file_name, file_path = save_sample_paper_pdf(file)
+        saved_path = os.path.join(
+            get_sample_paper_folder(),
+            file_name
+        )
+
+        paper = SamplePaper(
+            title=title,
+            description=description,
+            board="PSEB",
+            class_name=class_name,
+            subject=subject,
+            category=category,
+            file_name=file_name,
+            file_path=file_path,
+            is_published=False
+        )
+
+        db.session.add(paper)
+        db.session.commit()
+
+        return jsonify({
+            "success": True,
+            "message": "Sample paper uploaded successfully",
+            "paper": paper.to_dict()
+        }), 201
+
+    except ValueError as error:
+
+        return jsonify({
+            "success": False,
+            "message": str(error)
+        }), 400
+
+    except Exception:
+
+        db.session.rollback()
+
+        if saved_path and os.path.isfile(saved_path):
+            os.remove(saved_path)
+
+        current_app.logger.exception(
+            "Sample paper upload failed"
+        )
+
+        return jsonify({
+            "success": False,
+            "message": "Unable to upload sample paper"
+        }), 500
+
+
+# ------------------------------------------
+# ADMIN: GET ALL SAMPLE PAPERS
+# ------------------------------------------
+
+@sample_papers_bp.route("/admin", methods=["GET"])
+@admin_required
+def get_all_sample_papers():
+
+    papers = SamplePaper.query.order_by(
+        SamplePaper.created_at.desc()
+    ).all()
+
+    return jsonify({
+        "success": True,
+        "total_papers": len(papers),
+        "papers": [
+            paper.to_dict()
+            for paper in papers
+        ]
+    })
+
+# ==========================================
+
+# ------------------------------------------
+# ADMIN: PUBLISH / UNPUBLISH SAMPLE PAPER
+# ------------------------------------------
+
+@sample_papers_bp.route("/<int:paper_id>/publish", methods=["PATCH"])
+@admin_required
+def toggle_sample_paper_publish(paper_id):
+
+    paper = SamplePaper.query.get_or_404(paper_id)
+
+    paper.is_published = not paper.is_published
+
+    try:
+        db.session.commit()
+
+        return jsonify({
+            "success": True,
+            "message": (
+                "Sample paper published"
+                if paper.is_published
+                else "Sample paper unpublished"
+            ),
+            "paper": paper.to_dict()
+        })
+
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception("Sample paper publish update failed")
+
+        return jsonify({
+            "success": False,
+            "message": "Unable to update publication status"
+        }), 500
+
+
+# ------------------------------------------
+# ADMIN: DELETE SAMPLE PAPER
+# ------------------------------------------
+
+@sample_papers_bp.route("/<int:paper_id>", methods=["DELETE"])
+@admin_required
+def delete_sample_paper(paper_id):
+
+    paper = SamplePaper.query.get_or_404(paper_id)
+
+    try:
+        # Capture file path before deleting database record.
+        file_path = get_sample_paper_file_path(paper)
+
+        db.session.delete(paper)
+        db.session.commit()
+
+        # Delete physical file after successful database commit.
+        if file_path and os.path.isfile(file_path):
+            try:
+                os.remove(file_path)
+            except OSError:
+                current_app.logger.exception(
+                    "Sample paper database record deleted, but PDF cleanup failed"
+                )
+
+        return jsonify({
+            "success": True,
+            "message": "Sample paper deleted successfully"
+        })
+
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception("Sample paper deletion failed")
+
+        return jsonify({
+            "success": False,
+            "message": "Unable to delete sample paper"
+        }), 500
+
+# STUDENT: GET PUBLISHED SAMPLE PAPERS
+# ------------------------------------------
+
+@sample_papers_bp.route("", methods=["GET"])
+@student_required
+def get_published_sample_papers():
+
+    query = SamplePaper.query.filter_by(
+        is_published=True,
+        board="PSEB"
+    )
+
+    class_name = request.args.get("class_name")
+    subject = request.args.get("subject")
+    category = request.args.get("category")
+
+    if class_name:
+        class_name = normalize_class(class_name)
+
+        if class_name not in ALLOWED_CLASSES:
+            return jsonify({
+                "success": False,
+                "message": "Invalid class"
+            }), 400
+
+        query = query.filter_by(class_name=class_name)
+
+    if subject:
+        query = query.filter_by(subject=subject.strip())
+
+    if category:
+        if category not in SAMPLE_PAPER_CATEGORIES:
+            return jsonify({
+                "success": False,
+                "message": "Invalid category"
+            }), 400
+
+        query = query.filter_by(category=category)
+
+    papers = query.order_by(
+        SamplePaper.created_at.desc()
+    ).all()
+
+    return jsonify({
+        "success": True,
+        "total_papers": len(papers),
+        "papers": [
+            paper.to_dict()
+            for paper in papers
+        ]
+    })
+
+
+# ------------------------------------------
+# STUDENT: PREVIEW / DOWNLOAD SAMPLE PAPER
+# ------------------------------------------
+
+@sample_papers_bp.route("/<int:paper_id>/file", methods=["GET"])
+@student_required
+def get_sample_paper_file(paper_id):
+
+    paper = SamplePaper.query.filter_by(
+        id=paper_id,
+        is_published=True,
+        board="PSEB"
+    ).first_or_404()
+
+    path = get_sample_paper_file_path(paper)
+
+    if not path:
+        return jsonify({
+            "success": False,
+            "message": "Sample paper PDF not found"
+        }), 404
+
+    return send_file(
+        path,
+        mimetype="application/pdf",
+        as_attachment=False,
+        download_name=paper.file_name
+    )
 
 # ==========================================
 # ONLINE TEST SYSTEM
