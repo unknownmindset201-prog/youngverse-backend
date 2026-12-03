@@ -889,6 +889,7 @@ def delete_sample_paper(paper_id):
 # STUDENT: GET PUBLISHED SAMPLE PAPERS
 # ------------------------------------------
 
+@sample_papers_bp.route("/published", methods=["GET"])
 @sample_papers_bp.route("", methods=["GET"])
 @student_required
 def get_published_sample_papers():
