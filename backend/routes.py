@@ -70,6 +70,42 @@ sample_papers_bp = Blueprint(
     __name__,
     url_prefix="/api/sample-papers"
 )
+
+
+# ==========================================
+# ADMIN STUDENTS API
+# ==========================================
+
+students_bp = Blueprint(
+    "admin_students",
+    __name__,
+    url_prefix="/api/admin"
+)
+
+@students_bp.route("/students", methods=["GET"])
+@admin_required
+def get_admin_students():
+
+    students = Student.query.order_by(
+        Student.created_at.desc()
+    ).all()
+
+    return jsonify({
+        "success": True,
+        "total_students": len(students),
+        "active_students": sum(
+            1 for student in students if student.is_active
+        ),
+        "new_registrations": sum(
+            1 for student in students
+            if student.created_at and
+            (datetime.utcnow() - student.created_at).days < 30
+        ),
+        "students": [
+            student.to_dict() for student in students
+        ]
+    })
+
 # COMMON HELPERS
 # ==========================================
   

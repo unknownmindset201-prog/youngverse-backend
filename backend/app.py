@@ -1,4 +1,4 @@
-from pathlib import Path
+﻿from pathlib import Path
 
 from dotenv import load_dotenv
 
@@ -15,7 +15,7 @@ from . import models
 from .extensions import limiter
 
 from .auth import auth_bp
-from .routes import notes_bp, tests_bp, batches_bp, sample_papers_bp
+from .routes import notes_bp, tests_bp, batches_bp, sample_papers_bp, students_bp
 from .ai_tutor import ai_tutor_bp
 from .notifications import notifications_bp
 
@@ -41,6 +41,7 @@ def create_app():
     app.register_blueprint(auth_bp)
     app.register_blueprint(notes_bp)
     app.register_blueprint(sample_papers_bp)
+    app.register_blueprint(students_bp)
     app.register_blueprint(tests_bp)
     app.register_blueprint(batches_bp)
     app.register_blueprint(ai_tutor_bp)
