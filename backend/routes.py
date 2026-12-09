@@ -28,7 +28,6 @@ from .models import (
     ParentStudentLink,
     PublicIdCounter,
     Attendance,
-    AttendanceSession,
     Notification,
     NotificationRecipient
 )
@@ -3091,6 +3090,9 @@ def update_enrollment_status(enrollment_id):
 # STUDENT: MY APPROVED BATCHES
 # ==========================================
 
+
+
+# ==========================================
 @batches_bp.route("/student/my-batches", methods=["GET"])
 @student_required
 def get_my_batches():
