@@ -76,28 +76,43 @@ def upgrade():
             }
         )
 
-    # Create missing tables required by the parent OTP system.
-    op.create_table(
-        "public_id_counters",
-        sa.Column("id", sa.Integer(), primary_key=True),
-        sa.Column("entity_type", sa.String(20), nullable=False, unique=True),
-        sa.Column("last_value", sa.Integer(), nullable=False),
-    )
+    # Preserve existing tables; create only missing Parent OTP tables.
+    inspector = sa.inspect(bind)
 
-    op.create_table(
-        "parent_link_otps",
-        sa.Column("id", sa.Integer(), primary_key=True),
-        sa.Column("parent_id", sa.Integer(), sa.ForeignKey("parents.id"), nullable=False),
-        sa.Column("student_id", sa.Integer(), sa.ForeignKey("students.id"), nullable=False),
-        sa.Column("otp_hash", sa.String(128), nullable=False),
-        sa.Column("expires_at", sa.DateTime(), nullable=False),
-        sa.Column("attempts", sa.Integer(), nullable=False),
-        sa.Column("consumed_at", sa.DateTime(), nullable=True),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-    )
-    op.create_index("ix_parent_link_otps_parent_id", "parent_link_otps", ["parent_id"])
-    op.create_index("ix_parent_link_otps_student_id", "parent_link_otps", ["student_id"])
-    op.create_index("ix_parent_link_otps_expires_at", "parent_link_otps", ["expires_at"])
+    if not inspector.has_table("public_id_counters"):
+        op.create_table(
+            "public_id_counters",
+            sa.Column("id", sa.Integer(), primary_key=True),
+            sa.Column("entity_type", sa.String(20), nullable=False, unique=True),
+            sa.Column("last_value", sa.Integer(), nullable=False),
+        )
+
+    inspector = sa.inspect(bind)
+
+    if not inspector.has_table("parent_link_otps"):
+        op.create_table(
+            "parent_link_otps",
+            sa.Column("id", sa.Integer(), primary_key=True),
+            sa.Column("parent_id", sa.Integer(), sa.ForeignKey("parents.id"), nullable=False),
+            sa.Column("student_id", sa.Integer(), sa.ForeignKey("students.id"), nullable=False),
+            sa.Column("otp_hash", sa.String(128), nullable=False),
+            sa.Column("expires_at", sa.DateTime(), nullable=False),
+            sa.Column("attempts", sa.Integer(), nullable=False),
+            sa.Column("consumed_at", sa.DateTime(), nullable=True),
+            sa.Column("created_at", sa.DateTime(), nullable=False),
+        )
+
+    # Create only missing indexes.
+    for table, index_name, columns in (
+        ("parent_link_otps", "ix_parent_link_otps_parent_id", ["parent_id"]),
+        ("parent_link_otps", "ix_parent_link_otps_student_id", ["student_id"]),
+        ("parent_link_otps", "ix_parent_link_otps_expires_at", ["expires_at"]),
+    ):
+        existing_indexes = {
+            item["name"] for item in sa.inspect(bind).get_indexes(table)
+        }
+        if index_name not in existing_indexes:
+            op.create_index(index_name, table, columns)
 
     # Initialize counters without overwriting existing counter records.
     for entity_type, record_count in (
