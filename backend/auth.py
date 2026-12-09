@@ -1,6 +1,11 @@
-import os
+﻿import os
 import hmac
 import secrets
+import hashlib
+import smtplib
+import ssl
+from datetime import datetime, timedelta
+from email.message import EmailMessage
 from functools import wraps
 
 from PIL import Image, UnidentifiedImageError
@@ -8,13 +13,98 @@ from flask import Blueprint, request, jsonify, session, current_app
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy import update
 
 from .database import db
 from .extensions import limiter
-from .models import Student, Parent, ParentStudentLink, Batch, BatchEnrollment
+from .models import Student, Parent, ParentStudentLink, Batch, BatchEnrollment, PublicIdCounter, ParentLinkOTP
 
 
 auth_bp = Blueprint("auth", __name__, url_prefix="/api/auth")
+
+
+def send_parent_link_otp_email(parent, student, otp):
+    # Email sending is disabled unless explicitly enabled.
+    if os.environ.get("PARENT_LINK_EMAIL_ENABLED", "").lower() != "true":
+        return False
+
+    required = [
+        "SMTP_HOST", "SMTP_PORT", "SMTP_USER",
+        "SMTP_PASSWORD", "SMTP_FROM"
+    ]
+
+    if any(not os.environ.get(key) for key in required):
+        return False
+
+    message = EmailMessage()
+    message["Subject"] = "YoungVerse AI - Parent Verification Code"
+    message["From"] = os.environ["SMTP_FROM"]
+    message["To"] = parent.email
+    message.set_content(
+        f"Hello {parent.name},\n\n"
+        f"Your verification code for connecting a student account "
+        f"to YoungVerse AI is: {otp}\n\n"
+        f"This code expires in 5 minutes and can only be used once.\n"
+        f"If you did not request this, please ignore this email.\n"
+    )
+
+    host = os.environ["SMTP_HOST"]
+    port = int(os.environ["SMTP_PORT"])
+    context = ssl.create_default_context()
+
+    if port == 465:
+        with smtplib.SMTP_SSL(host, port, context=context, timeout=15) as server:
+            server.login(os.environ["SMTP_USER"], os.environ["SMTP_PASSWORD"])
+            server.send_message(message)
+    else:
+        with smtplib.SMTP(host, port, timeout=15) as server:
+            server.ehlo()
+            server.starttls(context=context)
+            server.ehlo()
+            server.login(os.environ["SMTP_USER"], os.environ["SMTP_PASSWORD"])
+            server.send_message(message)
+
+    return True
+
+
+def parent_otp_digest(parent_id, student_id, otp):
+    secret = current_app.config["SECRET_KEY"]
+    if isinstance(secret, str):
+        secret = secret.encode("utf-8")
+
+    payload = f"{parent_id}:{student_id}:{otp}".encode("utf-8")
+
+    return hmac.new(secret, payload, hashlib.sha256).hexdigest()
+
+
+
+
+
+def allocate_public_id(entity_type):
+    prefixes = {
+        "student": "YOU-AI-STU-",
+        "parent": "YOU-AI-PAR-"
+    }
+
+    if entity_type not in prefixes:
+        raise ValueError("Invalid public ID entity type")
+
+    result = db.session.execute(
+        update(PublicIdCounter)
+        .where(PublicIdCounter.entity_type == entity_type)
+        .values(last_value=PublicIdCounter.last_value + 1)
+        .returning(PublicIdCounter.last_value)
+    )
+
+    number = result.scalar_one_or_none()
+
+    if number is None:
+        raise RuntimeError("Public ID counter is not initialized")
+
+    return f"{prefixes[entity_type]}{number}"
+
+
+
 
 
 # =====================================
@@ -91,6 +181,61 @@ def parent_required(func):
 
 
 # =====================================
+# =====================================
+# COMMON SESSION VERIFICATION
+# =====================================
+
+@auth_bp.route("/session", methods=["GET"])
+def verify_session():
+    role = session.get("role")
+
+    if role == "admin":
+        session.permanent = True
+        return jsonify({
+            "success": True,
+            "authenticated": True,
+            "role": "admin"
+        }), 200
+
+    if role == "student":
+        student = Student.query.get(session.get("student_id"))
+
+        if not student or not student.is_active:
+            session.clear()
+            return jsonify({
+                "success": True,
+                "authenticated": False
+            }), 200
+
+        session.permanent = True
+        return jsonify({
+            "success": True,
+            "authenticated": True,
+            "role": "student"
+        }), 200
+
+    if role == "parent":
+        parent = Parent.query.get(session.get("parent_id"))
+
+        if not parent or not parent.is_active:
+            session.clear()
+            return jsonify({
+                "success": True,
+                "authenticated": False
+            }), 200
+
+        session.permanent = True
+        return jsonify({
+            "success": True,
+            "authenticated": True,
+            "role": "parent"
+        }), 200
+
+    return jsonify({
+        "success": True,
+        "authenticated": False
+    }), 200
+
 # ADMIN LOGIN
 # =====================================
 
@@ -148,8 +293,10 @@ def student_register():
     password = data.get("password", "")
     board = str(data.get("board", "PSEB")).strip().upper()
     class_name = str(data.get("class_name", "")).strip().lower()
+    guardian_email = str(data.get("guardian_email", "")).strip().lower()
+    guardian_phone = str(data.get("guardian_phone", "")).strip()
 
-    if not name or not email or not password or not class_name:
+    if not name or not email or not password or not class_name or not guardian_email:
         return jsonify({
             "success": False,
             "message": "All fields are required"
@@ -161,7 +308,10 @@ def student_register():
             "message": "Name is too long"
         }), 400
 
-    if len(email) > 150 or "@" not in email:
+    if (
+        len(email) > 150 or "@" not in email
+        or len(guardian_email) > 150 or "@" not in guardian_email
+    ):
         return jsonify({
             "success": False,
             "message": "Enter a valid email address"
@@ -171,6 +321,12 @@ def student_register():
         return jsonify({
             "success": False,
             "message": "Password must be at least 8 characters"
+        }), 400
+
+    if guardian_phone and len(guardian_phone) > 20:
+        return jsonify({
+            "success": False,
+            "message": "Guardian phone number is too long"
         }), 400
 
     if board != "PSEB":
@@ -196,10 +352,13 @@ def student_register():
         email=email,
         password_hash=generate_password_hash(password),
         board="PSEB",
-        class_name=class_name
+        class_name=class_name,
+        guardian_email=guardian_email,
+        guardian_phone=guardian_phone or None
     )
 
     try:
+        student.public_student_id = allocate_public_id("student")
         db.session.add(student)
         db.session.commit()
     except IntegrityError:
@@ -513,6 +672,7 @@ def parent_register():
     )
 
     try:
+        parent.public_parent_id = allocate_public_id("parent")
         db.session.add(parent)
         db.session.commit()
 
@@ -602,110 +762,352 @@ def parent_profile():
 
 
 # =====================================
-# STUDENT PARENT LINK CODE
-# =====================================
+# STUDENT PARENT LINK CODE - DEPRECATED
 
 @auth_bp.route("/student/parent-link-code", methods=["GET"])
 @student_required
 def get_parent_link_code():
-    student = Student.query.get(session.get("student_id"))
-
-    if not student or not student.is_active:
-        return jsonify({
-            "success": False,
-            "message": "Student account not found."
-        }), 404
-
-    if not student.parent_link_code:
-        student.parent_link_code = secrets.token_hex(16)
-
-        try:
-            db.session.commit()
-        except Exception:
-            db.session.rollback()
-            current_app.logger.exception("Parent link code generation failed")
-            return jsonify({
-                "success": False,
-                "message": "Could not generate linking code."
-            }), 500
-
     return jsonify({
-        "success": True,
-        "link_code": student.parent_link_code,
-        "message": "Parent linking code retrieved successfully."
-    }), 200
+        "success": False,
+        "message": "The old linking-code system is no longer available."
+    }), 410
 
 
-# =====================================
-# PARENT - LINK STUDENT
-# =====================================
+# PARENT - OLD LINK ROUTE DEPRECATED
 
 @auth_bp.route("/parent/link-student", methods=["POST"])
 @parent_required
 def link_student():
+    return jsonify({
+        "success": False,
+        "message": "Please use the new email verification process."
+    }), 410
+
+
+# PARENT - REQUEST LINK OTP
+
+@auth_bp.route("/parent/request-link-otp", methods=["POST"])
+@parent_required
+@limiter.limit("3 per hour")
+def request_parent_link_otp():
     data = request.get_json(silent=True) or {}
+    student_email = str(data.get("student_email", "")).strip().lower()
 
-    student_id = data.get("student_id")
-    link_code = str(data.get("link_code", "")).strip()
-
-    if not student_id or not link_code:
+    if not student_email or len(student_email) > 150 or "@" not in student_email:
         return jsonify({
             "success": False,
-            "message": "Student ID and linking code are required."
+            "message": "Enter a valid student email address."
         }), 400
 
+    parent = Parent.query.get(session.get("parent_id"))
+
+    if not parent or not parent.is_active:
+        return jsonify({
+            "success": False,
+            "message": "Parent account is unavailable."
+        }), 403
+
     student = Student.query.filter_by(
-        id=student_id,
+        email=student_email,
         is_active=True
     ).first()
 
-    if not student or not student.parent_link_code:
+    # Generic response prevents account/guardian enumeration.
+    if (
+        not student
+        or not student.guardian_email
+        or not hmac.compare_digest(
+            parent.email.lower(),
+            student.guardian_email.lower()
+        )
+    ):
         return jsonify({
             "success": False,
-            "message": "Invalid student ID or linking code."
+            "message": "Unable to verify this student-parent connection."
         }), 404
 
-    if not hmac.compare_digest(student.parent_link_code, link_code):
-        return jsonify({
-            "success": False,
-            "message": "Invalid student ID or linking code."
-        }), 404
-
-    existing_link = ParentStudentLink.query.filter_by(
-        parent_id=session["parent_id"],
+    existing = ParentStudentLink.query.filter_by(
+        parent_id=parent.id,
         student_id=student.id
     ).first()
 
-    if existing_link:
+    if existing:
         return jsonify({
             "success": False,
             "message": "This student is already linked."
         }), 409
 
-    new_link = ParentStudentLink(
-        parent_id=session["parent_id"],
-        student_id=student.id
-    )
+    # Do not create or store an OTP unless email delivery is configured.
+    if os.environ.get("PARENT_LINK_EMAIL_ENABLED", "").lower() != "true":
+        return jsonify({
+            "success": False,
+            "message": "Parent verification email service is not enabled yet."
+        }), 503
+
+    now = datetime.utcnow()
+    otp = f"{secrets.randbelow(1000000):06d}"
 
     try:
-        db.session.add(new_link)
+        # Serialize OTP requests for the same student on databases
+        # that support row-level locking (including PostgreSQL).
+        locked_student = (
+            Student.query
+            .filter_by(id=student.id, is_active=True)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+
+        if (
+            not locked_student
+            or not locked_student.guardian_email
+            or not hmac.compare_digest(
+                parent.email.lower(),
+                locked_student.guardian_email.lower()
+            )
+        ):
+            db.session.rollback()
+            return jsonify({
+                "success": False,
+                "message": "Unable to verify this student-parent connection."
+            }), 404
+
+        student = locked_student
+
+        # Recheck the link after acquiring the student row lock.
+        existing = ParentStudentLink.query.filter_by(
+            parent_id=parent.id,
+            student_id=student.id
+        ).first()
+
+        if existing:
+            db.session.rollback()
+            return jsonify({
+                "success": False,
+                "message": "This student is already linked."
+            }), 409
+
+        # Invalidate previous unused codes for this pair.
+        ParentLinkOTP.query.filter_by(
+            parent_id=parent.id,
+            student_id=student.id,
+            consumed_at=None
+        ).update(
+            {"consumed_at": now},
+            synchronize_session=False
+        )
+
+        record = ParentLinkOTP(
+            parent_id=parent.id,
+            student_id=student.id,
+            otp_hash=parent_otp_digest(parent.id, student.id, otp),
+            expires_at=now + timedelta(minutes=5),
+            attempts=0
+        )
+
+        db.session.add(record)
+        db.session.commit()
+
+        try:
+            delivered = send_parent_link_otp_email(parent, student, otp)
+        except Exception:
+            current_app.logger.exception("Parent verification email delivery failed")
+            delivered = False
+
+        if not delivered:
+            record.consumed_at = datetime.utcnow()
+            db.session.commit()
+
+            return jsonify({
+                "success": False,
+                "message": "Verification email could not be sent."
+            }), 503
+
+        return jsonify({
+            "success": True,
+            "message": "Verification code sent to your registered email."
+        }), 200
+
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception("Parent OTP request failed")
+        return jsonify({
+            "success": False,
+            "message": "Unable to process verification request."
+        }), 500
+
+
+# PARENT - VERIFY LINK OTP
+
+@auth_bp.route("/parent/verify-link-otp", methods=["POST"])
+@parent_required
+@limiter.limit("10 per hour")
+def verify_parent_link_otp():
+    data = request.get_json(silent=True) or {}
+
+    student_email = str(data.get("student_email", "")).strip().lower()
+    otp = str(data.get("otp", "")).strip()
+
+    if (
+        not student_email
+        or len(student_email) > 150
+        or len(otp) != 6
+        or not otp.isdigit()
+    ):
+        return jsonify({
+            "success": False,
+            "message": "Enter the student email and 6-digit verification code."
+        }), 400
+
+    parent = Parent.query.get(session.get("parent_id"))
+    student = Student.query.filter_by(
+        email=student_email,
+        is_active=True
+    ).first()
+
+    if (
+        not parent or not parent.is_active
+        or not student or not student.guardian_email
+        or not hmac.compare_digest(
+            parent.email.lower(),
+            student.guardian_email.lower()
+        )
+    ):
+        return jsonify({
+            "success": False,
+            "message": "Verification failed. Please request a new code."
+        }), 400
+
+    record = ParentLinkOTP.query.filter_by(
+        parent_id=parent.id,
+        student_id=student.id,
+        consumed_at=None
+    ).order_by(ParentLinkOTP.created_at.desc()).first()
+
+    now = datetime.utcnow()
+
+    if not record:
+        return jsonify({
+            "success": False,
+            "message": "Verification code is invalid or expired."
+        }), 400
+
+    if record.expires_at <= now or record.attempts >= 5:
+        db.session.execute(
+            update(ParentLinkOTP)
+            .where(
+                ParentLinkOTP.id == record.id,
+                ParentLinkOTP.consumed_at.is_(None)
+            )
+            .values(consumed_at=now)
+        )
+        db.session.commit()
+
+        return jsonify({
+            "success": False,
+            "message": "Verification code is invalid or expired."
+        }), 400
+
+    expected_hash = parent_otp_digest(parent.id, student.id, otp)
+
+    try:
+        # Atomic conditional consume: only one request can succeed.
+        consumed = db.session.execute(
+            update(ParentLinkOTP)
+            .where(
+                ParentLinkOTP.id == record.id,
+                ParentLinkOTP.parent_id == parent.id,
+                ParentLinkOTP.student_id == student.id,
+                ParentLinkOTP.consumed_at.is_(None),
+                ParentLinkOTP.expires_at > now,
+                ParentLinkOTP.attempts < 5,
+                ParentLinkOTP.otp_hash == expected_hash
+            )
+            .values(
+                consumed_at=now,
+                attempts=ParentLinkOTP.attempts + 1
+            )
+        )
+
+        if consumed.rowcount != 1:
+            # Count wrong attempts atomically; consume after attempt five.
+            failed = db.session.execute(
+                update(ParentLinkOTP)
+                .where(
+                    ParentLinkOTP.id == record.id,
+                    ParentLinkOTP.consumed_at.is_(None),
+                    ParentLinkOTP.expires_at > now,
+                    ParentLinkOTP.attempts < 5,
+                    ParentLinkOTP.otp_hash != expected_hash
+                )
+                .values(attempts=ParentLinkOTP.attempts + 1)
+            )
+
+            if failed.rowcount == 1:
+                attempts = db.session.query(
+                    ParentLinkOTP.attempts
+                ).filter_by(id=record.id).scalar()
+
+                if attempts >= 5:
+                    db.session.execute(
+                        update(ParentLinkOTP)
+                        .where(
+                            ParentLinkOTP.id == record.id,
+                            ParentLinkOTP.consumed_at.is_(None)
+                        )
+                        .values(consumed_at=now)
+                    )
+
+            db.session.commit()
+
+            return jsonify({
+                "success": False,
+                "message": "Verification code is invalid or expired."
+                if failed.rowcount != 1
+                else "Incorrect verification code."
+            }), 400
+
+        existing = ParentStudentLink.query.filter_by(
+            parent_id=parent.id,
+            student_id=student.id
+        ).first()
+
+        if existing:
+            db.session.commit()
+            return jsonify({
+                "success": False,
+                "message": "This student is already linked."
+            }), 409
+
+        db.session.add(ParentStudentLink(
+            parent_id=parent.id,
+            student_id=student.id
+        ))
+
         db.session.commit()
 
         return jsonify({
             "success": True,
-            "message": "Student linked successfully!"
+            "message": "Student linked successfully.",
+            "student_public_id": student.public_student_id
         }), 201
+
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({
+            "success": False,
+            "message": "This student is already linked."
+        }), 409
 
     except Exception:
         db.session.rollback()
-        current_app.logger.exception("Parent-student linking failed")
+        current_app.logger.exception("Parent OTP verification failed")
         return jsonify({
             "success": False,
-            "message": "Could not link student."
+            "message": "Unable to complete student linking."
         }), 500
 
 
-# =====================================
 # PARENT - CHILDREN LIST
 # =====================================
 
@@ -724,7 +1126,9 @@ def get_parent_children():
         if student and student.is_active:
             children.append({
                 "id": student.id,
+                "public_student_id": student.public_student_id,
                 "name": student.name,
+                "email": student.email,
                 "class_name": student.class_name,
                 "board": student.board,
                 "profile_photo": student.profile_photo
@@ -829,3 +1233,4 @@ def parent_logout():
         "success": True,
         "message": "Parent logged out successfully."
     }), 200
+

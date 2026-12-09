@@ -24,8 +24,13 @@ from .models import (
     Batch,
     BatchEnrollment,
     Student,
+    Parent,
     ParentStudentLink,
-    Attendance
+    PublicIdCounter,
+    Attendance,
+    AttendanceSession,
+    Notification,
+    NotificationRecipient
 )
 
 from .auth import (
@@ -81,6 +86,44 @@ students_bp = Blueprint(
     __name__,
     url_prefix="/api/admin"
 )
+
+
+@students_bp.route("/parent-student-registry", methods=["GET"])
+@admin_required
+def get_parent_student_registry():
+    query = (
+        db.session.query(ParentStudentLink, Parent, Student)
+        .join(Parent, Parent.id == ParentStudentLink.parent_id)
+        .join(Student, Student.id == ParentStudentLink.student_id)
+        .order_by(ParentStudentLink.created_at.desc())
+    )
+
+    records = []
+
+    for link, parent, student in query.limit(1000).all():
+        records.append({
+            "parent_public_id": parent.public_parent_id,
+            "parent_id": parent.id,
+            "parent_name": parent.name,
+            "parent_email": parent.email,
+            "parent_phone": parent.phone,
+            "student_public_id": student.public_student_id,
+            "student_id": student.id,
+            "student_name": student.name,
+            "student_email": student.email,
+            "board": student.board,
+            "class_name": student.class_name,
+            "status": "Linked" if student.is_active and parent.is_active else "Inactive",
+            "linked_at": link.created_at.isoformat() if link.created_at else None
+        })
+
+    return jsonify({
+        "success": True,
+        "total_links": len(records),
+        "total_parents": Parent.query.count(),
+        "total_students": Student.query.count(),
+        "records": records
+    }), 200
 
 @students_bp.route("/students", methods=["GET"])
 @admin_required

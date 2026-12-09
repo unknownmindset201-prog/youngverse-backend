@@ -226,6 +226,12 @@ class Student(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
 
+    public_student_id = db.Column(
+        db.String(32), unique=True, nullable=True, index=True
+    )
+    guardian_email = db.Column(db.String(150), nullable=True, index=True)
+    guardian_phone = db.Column(db.String(20), nullable=True)
+
     name = db.Column(db.String(120), nullable=False)
 
     email = db.Column(
@@ -263,6 +269,9 @@ class Student(db.Model):
 
         return {
             "id": self.id,
+            "public_student_id": self.public_student_id,
+            "guardian_email": self.guardian_email,
+            "guardian_phone": self.guardian_phone,
             "name": self.name,
             "email": self.email,
             "profile_photo": self.profile_photo,
@@ -421,6 +430,10 @@ class Parent(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
 
+    public_parent_id = db.Column(
+        db.String(32), unique=True, nullable=True, index=True
+    )
+
     name = db.Column(db.String(120), nullable=False)
 
     email = db.Column(
@@ -452,6 +465,7 @@ class Parent(db.Model):
 
         return {
             "id": self.id,
+            "public_parent_id": self.public_parent_id,
             "name": self.name,
             "email": self.email,
             "phone": self.phone,
@@ -748,3 +762,46 @@ class SamplePaper(db.Model):
                 if self.updated_at else None
             )
         }
+
+
+
+# =====================================
+# PUBLIC ID COUNTERS
+# =====================================
+
+class PublicIdCounter(db.Model):
+
+    __tablename__ = "public_id_counters"
+
+    id = db.Column(db.Integer, primary_key=True)
+    entity_type = db.Column(db.String(20), unique=True, nullable=False)
+    last_value = db.Column(db.Integer, nullable=False, default=0)
+
+
+# =====================================
+# PARENT LINK OTP
+# =====================================
+
+class ParentLinkOTP(db.Model):
+
+    __tablename__ = "parent_link_otps"
+
+    id = db.Column(db.Integer, primary_key=True)
+
+    parent_id = db.Column(
+        db.Integer, db.ForeignKey("parents.id"), nullable=False, index=True
+    )
+    student_id = db.Column(
+        db.Integer, db.ForeignKey("students.id"), nullable=False, index=True
+    )
+
+    otp_hash = db.Column(db.String(128), nullable=False)
+    expires_at = db.Column(db.DateTime, nullable=False, index=True)
+    attempts = db.Column(db.Integer, nullable=False, default=0)
+    consumed_at = db.Column(db.DateTime, nullable=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+    parent = db.relationship("Parent")
+    student = db.relationship("Student")
+
+
