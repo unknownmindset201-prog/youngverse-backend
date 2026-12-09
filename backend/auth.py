@@ -29,7 +29,7 @@ def send_parent_link_otp_email(parent, student, otp):
         return False
 
     required = [
-        "SMTP_HOST", "SMTP_PORT", "SMTP_USER",
+        "SMTP_SERVER", "SMTP_PORT", "SMTP_USERNAME",
         "SMTP_PASSWORD", "SMTP_FROM"
     ]
 
@@ -48,20 +48,20 @@ def send_parent_link_otp_email(parent, student, otp):
         f"If you did not request this, please ignore this email.\n"
     )
 
-    host = os.environ["SMTP_HOST"]
+    host = os.environ["SMTP_SERVER"]
     port = int(os.environ["SMTP_PORT"])
     context = ssl.create_default_context()
 
     if port == 465:
         with smtplib.SMTP_SSL(host, port, context=context, timeout=15) as server:
-            server.login(os.environ["SMTP_USER"], os.environ["SMTP_PASSWORD"])
+            server.login(os.environ["SMTP_USERNAME"], os.environ["SMTP_PASSWORD"])
             server.send_message(message)
     else:
         with smtplib.SMTP(host, port, timeout=15) as server:
             server.ehlo()
             server.starttls(context=context)
             server.ehlo()
-            server.login(os.environ["SMTP_USER"], os.environ["SMTP_PASSWORD"])
+            server.login(os.environ["SMTP_USERNAME"], os.environ["SMTP_PASSWORD"])
             server.send_message(message)
 
     return True
@@ -788,7 +788,7 @@ def link_student():
 
 @auth_bp.route("/parent/request-link-otp", methods=["POST"])
 @parent_required
-@limiter.limit("3 per hour")
+@limiter.limit("3 per hour", key_func=lambda: f"parent-otp:{session.get('parent_id')}")
 def request_parent_link_otp():
     data = request.get_json(silent=True) or {}
     student_email = str(data.get("student_email", "")).strip().lower()
@@ -1233,4 +1233,3 @@ def parent_logout():
         "success": True,
         "message": "Parent logged out successfully."
     }), 200
-
