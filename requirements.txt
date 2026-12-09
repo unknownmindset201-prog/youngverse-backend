@@ -9,4 +9,5 @@ gunicorn
 requests
 Pillow
 psycopg[binary]
-Flask-SQLAlchemy
+Flask-Migrate
+redis>=5,<9
